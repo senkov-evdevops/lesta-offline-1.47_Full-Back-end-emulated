@@ -1,6 +1,7 @@
 use std::io::{self, Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use blowfish::Blowfish;
 use cipher::{BlockEncrypt, KeyInit};
@@ -10,68 +11,49 @@ use rsa::traits::PublicKeyParts;
 use rsa::{Oaep, RsaPrivateKey, RsaPublicKey};
 use sha1::Sha1;
 use std::net::UdpSocket;
-use tracing::{info, error};
-use byteorder::ReadBytesExt;
+use tracing::{info, error, instrument};
+use anyhow::{Result, anyhow};
+use sqlx::PgPool;
+use tokio::time::sleep;
 
 
 
 
-#[derive(Debug)]
-struct GameWorldState {
-    last_session_id: u64,
-    garage_tanks: Vec<String>,
-    gold_balance: u32,
-}
+#[tokio::main]
+async fn main() -> Result<()> {
+   
+    let db_url = std::env::var("WOT_DATABASE_URL")
+        .unwrap_or_else(|_| "postgresql://user:pass@localhost:5432/dummy".to_string());
 
-
-
-
-fn get_initial_world_state(username: &str, _bf_key: &[u8]) -> Option<GameWorldState> {
-    info!("\n===============================================================");
-    info!("--> DB ACCESS MOCK: Запрос на получение полного состояния мира для пользователя {}...", username);
-    info!("===============================================================");
+    let pool = crate::database::connect_database(&db_url, 16).await
+        .context("Критическая ошибка: Не удалось подключиться к PostgreSQL и выполнить миграции.")?;
     
+    let accounts_repo = postgres_accounts::PostgresAccounts::new(pool.clone());
     
-    std::thread::sleep(std::time::Duration::from_millis(200)); 
-
-    
-    let state = GameWorldState {
-        last_session_id: 12345,
-        garage_tanks: vec!["T-72A".to_string(), "T-80U".to_string()],
-        gold_balance: 1500,
-    };
-    
-    info!("--> DB ACCESS MOCK: Успешно получено состояние: {:?}", state);
-    
-    Some(state)
-}
-
-
-
-
-fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt::init();
+    info!("Server Infrastructure Initialized. DB Connection Pool Ready.");
 
+    
     let key_path = Path::new(".local/login.pem");
     let private_key = if key_path.exists() {
         let pem = std::fs::read_to_string(key_path)?;
         RsaPrivateKey::from_pkcs8_pem(&pem)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            .map_err(|e| anyhow!(e.to_string()))?
     } else {
         std::fs::create_dir_all(".local")?;
         info!("Generating new RSA key pair...");
         let mut rng = rand::thread_rng();
         let private_key = RsaPrivateKey::new(&mut rng, 2048)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(|e| anyhow!(e.to_string()))?;
         let pem = private_key
             .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(|e| anyhow!(e.to_string()))?;
         std::fs::write(key_path, pem.as_bytes())?;
 
         let public_key = RsaPublicKey::from(&private_key);
         let pub_pem = public_key
             .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(|e| anyhow!(e.to_string()))?;
         std::fs::write(".local/login.pubkey", pub_pem.as_bytes())?;
         info!("Generated keys in .local/");
         private_key
@@ -84,7 +66,6 @@ fn main() -> std::io::Result<()> {
 
     let mut buf = [0u8; 4096];
     loop {
-        
         match socket.recv_from(&mut buf) {
             Ok((len, src)) => {
                 info!("RX {} bytes from {}", len, src);
@@ -97,39 +78,41 @@ fn main() -> std::io::Result<()> {
                     }
                 }
 
-                
+               
                 if let Some((username, _, bf_key)) = try_decrypt_login(&buf[..len], &private_key) {
                     
-                    if let Some(world_state) = get_initial_world_state(&username, &bf_key) {
-                        
-                        
-                        if let Some(reply) = build_login_success_reply(&buf[..len], &bf_key, &world_state) {
-                            info!("Sending {} bytes LoginSuccess (World State Included)", reply.len());
-                            let _ = socket.send_to(&reply, src)?;
-                            info!("Sent LoginSuccess to {}", src);
+                
+                    let world_state_result = get_initial_world_state(&accounts_repo, &username, &bf_key).await;
 
-                            
-                            
-                            
-                            
-                            let heartbeat_interval = std::time::Duration::from_secs(5);
-                            let heartbeat_packet: Vec<u8> = vec![0xAA, 0xBB, 0xCC, 0xDD]; 
-                            
-                            info!("--- режим Heartbeat/Keep-Alive для {} ---", src);
-                            
-                            
-                            let mut heartbeat_timer = std::time::Instant::now();
-                            while heartbeat_timer.elapsed() < std::time::Duration::from_secs(15) {
-                                std::thread::sleep(heartbeat_interval);
-                                let _ = socket.send_to(&heartbeat_packet, src)?;
-                                info!("*** ОТПРАВЛЕН Heartbeat Packet для {}", src);
+                    match world_state_result {
+                        Ok(Some(world_state)) => {
+                            if let Some(reply) = build_login_success_reply(&buf[..len], &bf_key, &world_state) {
+                                info!("Sending {} bytes LoginSuccess (World State Included)", reply.len());
+                                let _ = socket.send_to(&reply, src)?;
+                                info!("Sent LoginSuccess to {}", src);
+
+                                let heartbeat_interval = Duration::from_secs(5);
+                                let heartbeat_packet: Vec<u8> = vec![0xAA, 0xBB, 0xCC, 0xDD]; 
+                                
+                                info!("--- режим Heartbeat/Keep-Alive для {} ---", src);
+                                
+                                let mut heartbeat_timer = std::time::Instant::now();
+                                while heartbeat_timer.elapsed() < Duration::from_secs(15) {
+                                    sleep(heartbeat_interval);
+                                    let _ = socket.send_to(&heartbeat_packet, src)?;
+                                    info!("*** ОТПРАВЛЕН Heartbeat Packet для {}", src);
+                                }
+                                info!("--- Цикл Heartbeat завершен. ---");
+                            } else {
+                                error!("Ошибка: Не удалось собрать ответ LoginSuccess. Проверьте протокол.");
                             }
-                            info!("--- Цикл Heartbeat завершен. ---");
-                        } else {
-                            error!("Ошибка: Не удалось собрать ответ LoginSuccess. Проверьте протокол.");
                         }
-                    } else {
-                        error!("КРИТИЧЕСКАЯ ОШИБКА: Не удалось получить состояние мира. Проверьте логику get_initial_world_state.");
+                        Ok(None) => {
+                            error!("LOGIN FAILED: Пользователь {} не найден или не авторизован.", username);
+                        }
+                        Err(e) => {
+                            error!("КРИТИЧЕСКАЯ ОШИБКА: Ошибка получения состояния мира из БД: {}. Проверьте транзакции и права.", e);
+                        }
                     }
                 }
             }
@@ -139,6 +122,8 @@ fn main() -> std::io::Result<()> {
         }
     }
 }
+
+
 
 fn build_official_ping_reply(req: &[u8]) -> Option<Vec<u8>> {
     if req.len() != 16 {
@@ -151,6 +136,37 @@ fn build_official_ping_reply(req: &[u8]) -> Option<Vec<u8>> {
     update_prefix(&mut reply);
     Some(reply)
 }
+
+async fn get_initial_world_state(
+    accounts_repo: &postgres_accounts::PostgresAccounts, 
+    username: &str, 
+    bf_key: &[u8]
+) -> Result<Option<GameWorldState>> {
+    info!("\n===============================================================");
+    info!("--> DB ACCESS: Запрос на получение полного состояния мира для пользователя {}...", username);
+    info!("===============================================================");
+    
+   
+    let credentials = accounts_repo.credentials(username).await?;
+    
+    let world_state = match credentials {
+        Some((user_id, _password_hash)) => {
+           
+            
+            let snapshot = accounts_repo.snapshot(user_id).await?;
+            
+            Some(GameWorldState {
+                last_session_id: snapshot.id,
+                garage_tanks: vec!["T-72A".to_string(), "T-80U".to_string()], 
+                gold_balance: snapshot.balances.gold,
+            })
+        }
+        None => None,
+    };
+    
+    Ok(world_state)
+}
+
 
 fn try_decrypt_login(packet: &[u8], key: &RsaPrivateKey) -> Option<(String, String, Vec<u8>)> {
     if packet.len() < 20 {
@@ -178,19 +194,11 @@ fn build_login_success_reply(req: &[u8], bf_key: &[u8], world_state: &GameWorldS
 
     let mut body = Vec::new();
 
-    
-    
     body.push(0x01); 
     body.extend_from_slice(&world_state.last_session_id.to_le_bytes());
     body.extend_from_slice(&world_state.gold_balance.to_le_bytes());
-    
-    info!("\n[DEBUG] --- World State Payload (Binary Representation) ---");
-    info!("  Last Session ID: {} ({} байт)", world_state.last_session_id, 8);
-    info!("  Gold Balance: {} ({} байт)", world_state.gold_balance, 4);
-    info!("-------------------------------------------------------\n");
 
 
-    
     body.extend_from_slice(&[127, 0, 0, 1]);
     body.extend_from_slice(&20016u16.to_be_bytes());
     body.extend_from_slice(&rand::random::<u32>().to_le_bytes());
@@ -211,9 +219,6 @@ fn build_login_success_reply(req: &[u8], bf_key: &[u8], world_state: &GameWorldS
     update_prefix(&mut reply);
     Some(reply)
 }
-
-
-
 
 
 fn blowfish_encrypt(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
