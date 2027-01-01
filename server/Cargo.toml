@@ -15,6 +15,3 @@ blowfish = "0.9"
 cipher = "0.4"
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "uuid"] }
 dotenvy = "0.15"
-serde = { version = "1.0", features = ["derive"] }
-axum = { version = "0.6", features = ["macros", "http"] }
-tower-http = { version = "0.5", features = ["fs"] }
