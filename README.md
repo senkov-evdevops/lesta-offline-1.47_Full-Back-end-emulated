@@ -13,7 +13,7 @@
 
 ## Лицензия
 
-[MIT][LICENSE]
+[MIT](LICENSE)
 
 ## Version project 1.0 Started Emulated
 
