@@ -13,302 +13,440 @@ use sha1::Sha1;
 use std::net::UdpSocket;
 use tracing::{info, error, instrument};
 use anyhow::{Result, anyhow};
-use sqlx::PgPool;
+use sqlx::{PgPool, Transaction, Postgres};
 use tokio::time::sleep;
 
 
 
 
-#[tokio::main]
-async fn main() -> Result<()> {
-   
-    let db_url = std::env::var("WOT_DATABASE_URL")
-        .unwrap_or_else(|_| "postgresql://user:pass@localhost:5432/dummy".to_string());
+#[derive(Clone)]
+struct PostgresAccounts {
+    pool: PgPool,
+}
 
-    let pool = crate::database::connect_database(&db_url, 16).await
-        .context("Критическая ошибка: Не удалось подключиться к PostgreSQL и выполнить миграции.")?;
-    
-    let accounts_repo = postgres_accounts::PostgresAccounts::new(pool.clone());
-    
-    tracing_subscriber::fmt::init();
-    info!("Server Infrastructure Initialized. DB Connection Pool Ready.");
+impl PostgresAccounts {
+    pub fn connection_pool(&self) -> PgPool {
+        self.pool.clone()
+    }
 
-    
-    let key_path = Path::new(".local/login.pem");
-    let private_key = if key_path.exists() {
-        let pem = std::fs::read_to_string(key_path)?;
-        RsaPrivateKey::from_pkcs8_pem(&pem)
-            .map_err(|e| anyhow!(e.to_string()))?
-    } else {
-        std::fs::create_dir_all(".local")?;
-        info!("Generating new RSA key pair...");
-        let mut rng = rand::thread_rng();
-        let private_key = RsaPrivateKey::new(&mut rng, 2048)
-            .map_err(|e| anyhow!(e.to_string()))?;
-        let pem = private_key
-            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .map_err(|e| anyhow!(e.to_string()))?;
-        std::fs::write(key_path, pem.as_bytes())?;
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
 
-        let public_key = RsaPublicKey::from(&private_key);
-        let pub_pem = public_key
-            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
-            .map_err(|e| anyhow!(e.to_string()))?;
-        std::fs::write(".local/login.pubkey", pub_pem.as_bytes())?;
-        info!("Generated keys in .local/");
-        private_key
+    #[tracing::instrument(name = "accounts.postgres.catalog_keys", skip_all, fields(ddd.bounded_context.name = "accounts", input.collection = "account_vehicles"), err)]
+    pub async fn catalog_keys(&self) -> Result<Vec<String>> {
+        Ok({
+            let statement =
+                "SELECT DISTINCT catalog_key FROM accounts.owned_vehicles ORDER BY catalog_key";
+            
+            sqlx::query_scalar(statement).fetch_all(&self.pool).await
+        }?)
+    }
+}
+
+
+
+
+async fn save_granted_balance(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    change: &ProgressionChange,
+    currency: crate::GrantCurrency,
+) -> Result<bool> {
+    let statement = match currency {
+        crate::GrantCurrency::Credits => {
+            "UPDATE accounts.accounts SET credits=$3, revision=$4 WHERE id=$1 AND revision=$2"
+        }
+        crate::GrantCurrency::Gold => {
+            "UPDATE accounts.accounts SET gold=$3, revision=$4 WHERE id=$1 AND revision=$2"
+        }
+        crate::GrantCurrency::Bonds => {
+            "UPDATE accounts.accounts SET bonds=$3, revision=$4 WHERE id=$1 AND revision=$2"
+        }
+        crate::GrantCurrency::FreeXp => {
+            "UPDATE accounts.accounts SET free_xp=$3, revision=$4 WHERE id=$1 AND revision=$2"
+        }
+        crate::GrantCurrency::EquipmentComponents => {
+            "UPDATE accounts.accounts SET equipment_components=$3, revision=$4 WHERE id=$1 AND revision=$2"
+        }
     };
+    let snapshot = &change.snapshot;
+    let updated = sqlx::query(statement)
+        .bind(snapshot.id)
+        .bind(change.previous_revision)
+        .bind(currency.balance(&snapshot.balances))
+        .bind(snapshot.revision)
+        .execute(&mut **tx)
+        .await?;
+    Ok(updated.rows_affected() == 1)
+}
 
-    let private_key = Arc::new(private_key);
-    let addr = "0.0.0.0:20016";
-    let socket = UdpSocket::bind(addr)?;
-    info!("Listening on {}", addr);
+async fn save_granted_depot_stock(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    change: &ProgressionChange,
+    stock: &crate::GrantedDepotStock,
+) -> Result<bool> {
+    let statement = "UPDATE accounts.accounts SET progression=jsonb_set(progression,ARRAY['depot',$3],to_jsonb($4::bigint)), revision=$5 WHERE id=$1 AND revision=$2";
+    let updated = sqlx::query(statement)
+        .bind(change.snapshot.id)
+        .bind(change.previous_revision)
+        .bind(stock.item.to_string())
+        .bind(i64::from(stock.total))
+        .bind(change.snapshot.revision)
+        .execute(&mut **tx)
+        .await?;
+    Ok(updated.rows_affected() == 1)
+}
 
-    let mut buf = [0u8; 4096];
-    loop {
-        match socket.recv_from(&mut buf) {
-            Ok((len, src)) => {
-                info!("RX {} bytes from {}", len, src);
+async fn finish_progression(
+    tx: Transaction<'_, sqlx::Postgres>,
+    result: Result<bool>,
+) -> Result<bool> {
+    if matches!(result, Ok(true)) {
+        tx.commit().await?;
+        tracing::Span::current().record("output.outcome", "committed");
+    } else {
+        tx.rollback().await?;
+        tracing::Span::current().record(
+            "output.outcome",
+            if result.is_err() { "failed" } else { "stale" },
+        );
+    }
+    result
+}
 
-                
-                if len == 16 {
-                    if let Some(reply) = build_official_ping_reply(&buf[..len]) {
-                        let _ = socket.send_to(&reply, src)?;
-                        info!("Ping reply to {}", src);
-                    }
-                }
+async fn save_premium_purchase(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    change: &ProgressionChange,
+) -> Result<bool> {
+    let snapshot = &change.snapshot;
+    let statement = "UPDATE accounts.accounts SET gold=$3, progression=jsonb_set(progression,'{premium_expires_at}',to_jsonb($4::bigint)), revision=$5 WHERE id=$1 AND revision=$2";
+    let updated = sqlx::query(statement)
+        .bind(snapshot.id)
+        .bind(change.previous_revision)
+        .bind(snapshot.balances.gold)
+        .bind(i64::from(snapshot.progression.premium_expires_at))
+        .bind(snapshot.revision)
+        .execute(&mut **tx)
+        .await?;
+    Ok(updated.rows_affected() == 1)
+}
 
-               
-                if let Some((username, _, bf_key)) = try_decrypt_login(&buf[..len], &private_key) {
-                    
-                
-                    let world_state_result = get_initial_world_state(&accounts_repo, &username, &bf_key).await;
+async fn save_garage_progression(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    change: &ProgressionChange,
+    vehicle_change: OwnedVehicleChange,
+) -> Result<bool> {
+    let snapshot = &change.snapshot;
+    let retained_ids: Vec<_> = snapshot
+        .vehicles
+        .iter()
+        .map(|vehicle| vehicle.inventory_id)
+        .filter(|&id| Some(id) != change.acquired_vehicle())
+        .collect();
+    let statement = "UPDATE accounts.accounts SET credits=$3, free_xp=$4, progression=$5, depot_shells=$6, revision=$7, gold=$8, berths=$9, crew_roster=$10, bonds=$11, slots=$12, equipment_components=$13 WHERE id=$1 AND revision=$2
+        RETURNING (SELECT COUNT(*) FROM accounts.owned_vehicles WHERE account_id=$1 AND inventory_id=ANY($14))";
+    let retained: Option<i64> = sqlx::query_scalar(statement)
+        .bind(snapshot.id)
+        .bind(change.previous_revision)
+        .bind(snapshot.balances.credits)
+        .bind(snapshot.balances.free_xp)
+        .bind(sqlx::types::Json(&snapshot.progression))
+        .bind(sqlx::types::Json(&snapshot.depot_shells))
+        .bind(snapshot.revision)
+        .bind(snapshot.balances.gold)
+        .bind(snapshot.balances.berths)
+        .bind(sqlx::types::Json(&snapshot.crew))
+        .bind(snapshot.balances.bonds)
+        .bind(snapshot.balances.slots)
+        .bind(snapshot.balances.equipment_components)
+        .bind(&retained_ids)
+        .fetch_optional(&mut **tx)
+        .await?;
+    
+    let Some(retained) = retained else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        usize::try_from(retained)? == retained_ids.len(),
+        "Owned vehicle no longer exists"
+    );
 
-                    match world_state_result {
-                        Ok(Some(world_state)) => {
-                            if let Some(reply) = build_login_success_reply(&buf[..len], &bf_key, &world_state) {
-                                info!("Sending {} bytes LoginSuccess (World State Included)", reply.len());
-                                let _ = socket.send_to(&reply, src)?;
-                                info!("Sent LoginSuccess to {}", src);
-
-                                let heartbeat_interval = Duration::from_secs(5);
-                                let heartbeat_packet: Vec<u8> = vec![0xAA, 0xBB, 0xCC, 0xDD]; 
-                                
-                                info!("--- режим Heartbeat/Keep-Alive для {} ---", src);
-                                
-                                let mut heartbeat_timer = std::time::Instant::now();
-                                while heartbeat_timer.elapsed() < Duration::from_secs(15) {
-                                    sleep(heartbeat_interval);
-                                    let _ = socket.send_to(&heartbeat_packet, src)?;
-                                    info!("*** ОТПРАВЛЕН Heartbeat Packet для {}", src);
-                                }
-                                info!("--- Цикл Heartbeat завершен. ---");
-                            } else {
-                                error!("Ошибка: Не удалось собрать ответ LoginSuccess. Проверьте протокол.");
-                            }
-                        }
-                        Ok(None) => {
-                            error!("LOGIN FAILED: Пользователь {} не найден или не авторизован.", username);
-                        }
-                        Err(e) => {
-                            error!("КРИТИЧЕСКАЯ ОШИБКА: Ошибка получения состояния мира из БД: {}. Проверьте транзакции и права.", e);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Ошибка приема данных UDP: {}. Повторная попытка...", e);
-            }
+    match vehicle_change {
+        OwnedVehicleChange::None => {}
+        OwnedVehicleChange::Sold(inventory_id) => {
+            let statement =
+                "DELETE FROM accounts.owned_vehicles WHERE account_id=$1 AND inventory_id=$2";
+            let deleted = sqlx::query(statement)
+                .bind(snapshot.id)
+                .bind(inventory_id)
+                .execute(&mut **tx)
+                .await?;
+            anyhow::ensure!(
+                deleted.rows_affected() == 1,
+                "Sold vehicle no longer exists"
+            );
+        }
+        OwnedVehicleChange::Acquired(id) => {
+            let vehicle = snapshot
+                .vehicles
+                .iter()
+                .find(|vehicle| vehicle.inventory_id == id)
+                .context("Acquired vehicle missing from planned garage")?;
+            let statement = "INSERT INTO accounts.owned_vehicles(account_id,inventory_id,catalog_key,ammunition) VALUES($1,$2,$3,$4)";
+            sqlx::query(statement)
+                .bind(snapshot.id)
+                .bind(vehicle.inventory_id)
+                .bind(&vehicle.catalog_key)
+                .bind(sqlx::types::Json(&vehicle.ammunition))
+                .execute(&mut **tx)
+                .await?;
+        }
+        OwnedVehicleChange::Ammunition(id) => {
+            let ammunition = snapshot
+                .vehicles
+                .iter()
+                .find(|vehicle| vehicle.inventory_id == id)
+                .map(|vehicle| &vehicle.ammunition)
+                .context("Ammunition missing from planned vehicle")?;
+            save_vehicle_ammunition(tx, snapshot.id, id, ammunition).await?;
         }
     }
+    Ok(true)
 }
 
-
-
-fn build_official_ping_reply(req: &[u8]) -> Option<Vec<u8>> {
-    if req.len() != 16 {
-        return None;
+async fn apply_progression(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    change: &ProgressionChange,
+) -> Result<bool> {
+    match &change.mutation {
+        crate::GrantCurrency::Credits => save_granted_balance(tx, change, crate::GrantCurrency::Credits).await,
+        crate::GrantCurrency::Gold => save_granted_balance(tx, change, crate::GrantCurrency::Gold).await,
+        crate::GrantCurrency::Bonds => save_granted_balance(tx, change, crate::GrantCurrency::Bonds).await,
+        crate::GrantCurrency::FreeXp => save_granted_balance(tx, change, crate::GrantCurrency::FreeXp).await,
+        crate::GrantCurrency::EquipmentComponents => save_granted_balance(tx, change, crate::GrantCurrency::EquipmentComponents).await,
     }
-    let request_id = u32::from_le_bytes([req[7], req[8], req[9], req[10]]);
-    let mut reply = vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x05, 0x00, 0x00, 0x00];
-    reply.extend_from_slice(&request_id.to_le_bytes());
-    reply.push(0x00);
-    update_prefix(&mut reply);
-    Some(reply)
 }
 
-async fn get_initial_world_state(
-    accounts_repo: &postgres_accounts::PostgresAccounts, 
-    username: &str, 
-    bf_key: &[u8]
-) -> Result<Option<GameWorldState>> {
-    info!("\n===============================================================");
-    info!("--> DB ACCESS: Запрос на получение полного состояния мира для пользователя {}...", username);
-    info!("===============================================================");
-    
-   
-    let credentials = accounts_repo.credentials(username).await?;
-    
-    let world_state = match credentials {
-        Some((user_id, _password_hash)) => {
-           
-            
-            let snapshot = accounts_repo.snapshot(user_id).await?;
-            
-            Some(GameWorldState {
-                last_session_id: snapshot.id,
-                garage_tanks: vec!["T-72A".to_string(), "T-80U".to_string()], 
-                gold_balance: snapshot.balances.gold,
+async fn save_vehicle_ammunition(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    inventory_id: i64,
+    ammunition: &VehicleAmmunition,
+) -> Result<()> {
+    let statement =
+        "UPDATE accounts.owned_vehicles SET ammunition=$3 WHERE account_id=$1 AND inventory_id=$2";
+    sqlx::query(statement)
+        .bind(account_id)
+        .bind(inventory_id)
+        .bind(sqlx::types::Json(ammunition))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl AccountRepository for PostgresAccounts {
+    #[tracing::instrument(name = "accounts.postgres.credentials", skip_all, fields(ddd.bounded_context.name = "accounts", input.username.bytes = username.len()), err)]
+    async fn credentials(&self, username: &str) -> Result<Option<(i64, String)>> {
+        Ok({
+            let statement = "SELECT id,password_hash FROM accounts.accounts WHERE username=$1";
+            sqlx::query_as(statement)
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await
+        }?)
+    }
+
+    #[tracing::instrument(name = "accounts.postgres.snapshot", skip_all, fields(ddd.bounded_context.name = "accounts", input.id = id), err)]
+    async fn snapshot(&self, id: i64) -> Result<AccountSnapshot> {
+        let mut tx = wot_platform::observability::database("accounts", "BEGIN", self.pool.begin()).await?;
+        {
+            let statement = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY";
+            wot_platform::observability::database(
+                "accounts",
+                statement,
+                sqlx::query(statement).execute(&mut *tx),
+            )
+            .await
+        }?;
+        let snapshot = read_snapshot(&mut tx, id).await?;
+        wot_platform::observability::database("accounts", "COMMIT", tx.commit()).await?;
+        Ok(snapshot)
+    }
+
+    #[tracing::instrument(name = "accounts.postgres.save_progression", skip_all, fields(ddd.bounded_context.name = "accounts", user.id = change.snapshot.id, input.previous_revision = change.previous_revision, output.outcome = tracing::field::Empty), err)]
+    async fn save_progression(&self, change: &ProgressionChange) -> Result<bool> {
+        let mut tx = wot_platform::observability::database("accounts", "BEGIN", self.pool.begin()).await?;
+        let updated = apply_progression(&mut tx, change).await;
+        finish_progression(tx, updated).await
+    }
+
+    async fn grant_receipt(
+        &self,
+        account_id: i64,
+        operation: &GrantOperationId,
+        grant: PlayerGrant,
+    ) -> Result<Option<GrantReceipt>> {
+        grant_receipts::find(&self.pool, account_id, operation, grant).await
+    }
+
+    async fn save_grant(
+        &self,
+        change: &ProgressionChange,
+        operation: &GrantOperationId,
+        grant: PlayerGrant,
+    ) -> Result<GrantWrite> {
+        grant_receipts::save(&self.pool, change, operation, grant).await
+    }
+
+    #[tracing::instrument(name = "accounts.postgres.save_ammunition", skip_all, fields(ddd.bounded_context.name = "accounts", user.id = change.snapshot.id, input.previous_revision = change.previous_revision), err)]
+    async fn save_ammunition(&self, change: &AmmunitionChange) -> Result<bool> {
+        let snapshot = &change.snapshot;
+        let ammunition = change
+            .ammunition()
+            .context("Missing proposed vehicle ammunition")?;
+        let mut tx = wot_platform::observability::database("accounts", "BEGIN", self.pool.begin()).await?;
+        let updated = {
+            let statement = "UPDATE accounts.accounts SET credits=$3, gold=$4, depot_shells=$5, revision=$6 WHERE id=$1 AND revision=$2";
+            wot_platform::observability::database(
+                "accounts",
+                statement,
+                sqlx::query(statement)
+                    .bind(snapshot.id)
+                    .bind(change.previous_revision)
+                    .bind(snapshot.balances.credits)
+                    .bind(snapshot.balances.gold)
+                    .bind(sqlx::types::Json(&snapshot.depot_shells))
+                    .bind(snapshot.revision)
+                    .execute(&mut *tx)
+                    .await?
+            );
+            Ok(updated.rows_affected() == 1)
+        }.await?;
+        Ok(updated)
+    }
+
+    #[tracing::instrument(name = "accounts.postgres.save_settings", skip_all, fields(ddd.bounded_context.name = "accounts", input.id = id, input.settings.count = settings.len(), output.outcome = tracing::field::Empty, output.revision = tracing::field::Empty), err)]
+    async fn save_settings(
+        &self,
+        id: i64,
+        settings: BTreeMap<i32, i32>,
+    ) -> Result<SettingsOutcome> {
+        let mut tx = wot_platform::observability::database("accounts", "BEGIN", self.pool.begin()).await?;
+        let outcome = async {
+            let statement = "SELECT revision, settings @> $2::jsonb FROM accounts.accounts WHERE id=$1 FOR UPDATE";
+            let (previous_revision, unchanged): (i64, bool) = wot_platform::observability::database(
+                "accounts",
+                statement,
+                sqlx::query_as(statement)
+                    .bind(id)
+                    .bind(sqlx::types::Json(&settings))
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(AccountNotFound(id))?;
+            if unchanged {
+                return Ok(SettingsOutcome::Unchanged {
+                    revision: previous_revision,
+                });
+            }
+
+            let statement = "UPDATE accounts.accounts SET settings=settings || $2::jsonb, revision=revision+1 WHERE id=$1";
+            wot_platform::observability::database(
+                "accounts",
+                statement,
+                sqlx::query(statement)
+                    .bind(id)
+                    .bind(sqlx::types::Json(settings))
+                    .execute(&mut *tx)
+                    .await?;
+            let snapshot = read_snapshot(&mut tx, id).await?;
+            Ok(SettingsOutcome::Committed {
+                previous_revision,
+                snapshot: Box::new(AccountView(snapshot)),
             })
         }
-        None => None,
-    };
-    
-    Ok(world_state)
-}
-
-
-fn try_decrypt_login(packet: &[u8], key: &RsaPrivateKey) -> Option<(String, String, Vec<u8>)> {
-    if packet.len() < 20 {
-        return None;
-    }
-    let payload = &packet[6..];
-    if payload.len() < 14 {
-        return None;
-    }
-    let cursor = Cursor::new(&payload[14..]);
-    let mut rsa_reader = RsaReader::new(cursor, key);
-    let _flags = rsa_reader.read_u8().ok()?;
-    let username = read_string_variable(&mut rsa_reader).ok()?;
-    let password = read_string_variable(&mut rsa_reader).ok()?;
-    let bf_key = read_blob_variable(&mut rsa_reader).ok()?;
-    Some((username, password, bf_key))
-}
-
-
-fn build_login_success_reply(req: &[u8], bf_key: &[u8], world_state: &GameWorldState) -> Option<Vec<u8>> {
-    if req.len() < 20 || bf_key.len() < 4 {
-        return None;
-    }
-    let request_id = u32::from_le_bytes([req[5], req[6], req[7], req[8]]);
-
-    let mut body = Vec::new();
-
-    body.push(0x01); 
-    body.extend_from_slice(&world_state.last_session_id.to_le_bytes());
-    body.extend_from_slice(&world_state.gold_balance.to_le_bytes());
-
-
-    body.extend_from_slice(&[127, 0, 0, 1]);
-    body.extend_from_slice(&20016u16.to_be_bytes());
-    body.extend_from_slice(&rand::random::<u32>().to_le_bytes());
-    body.extend_from_slice(&rand::random::<[u8; 16]>());
-
-    let encrypted = blowfish_encrypt(bf_key, &body)?;
-
-    let mut reply = Vec::new();
-    reply.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-    reply.extend_from_slice(&[0x00, 0x00]);
-    reply.push(0xFF);
-    let len_pos = reply.len();
-    reply.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-    reply.extend_from_slice(&request_id.to_le_bytes());
-    reply.extend_from_slice(&encrypted);
-    let body_len = (reply.len() - len_pos - 4) as u32;
-    reply[len_pos..len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
-    update_prefix(&mut reply);
-    Some(reply)
-}
-
-
-fn blowfish_encrypt(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    let bf: Blowfish<byteorder::BigEndian> = Blowfish::new_from_slice(key).ok()?;
-    let mut out = Vec::new();
-    let mut prev_clear = [0u8; 8];
-    let mut pos = 0;
-    while pos < data.len() {
-        let mut clear = [0u8; 8];
-        let rem = (data.len() - pos).min(8);
-        clear[..rem].copy_from_slice(&data[pos..pos + rem]);
-        let mut xored = [0u8; 8];
-        for i in 0..8 {
-            xored[i] = clear[i] ^ prev_clear[i];
-        }
-        let mut enc = GenericArray::clone_from_slice(&xored);
-        bf.encrypt_block(&mut enc);
-        out.extend_from_slice(enc.as_slice());
-        prev_clear = clear;
-        pos += 8;
-    }
-    Some(out)
-}
-
-fn update_prefix(packet: &mut [u8]) {
-    if packet.len() < 12 {
-        return;
-    }
-    let p0 = u32::from_le_bytes(packet[4..8].try_into().unwrap());
-    let p1 = u32::from_le_bytes(packet[8..12].try_into().unwrap());
-    let a = 0u32.wrapping_add(p0).wrapping_add(p1);
-    let b = a << 13;
-    let c = (b ^ a) >> 17;
-    let d = c ^ b ^ a ^ ((c ^ b ^ a) << 5);
-    packet[..4].copy_from_slice(&d.to_le_bytes());
-}
-
-struct RsaReader<'a, R: Read> {
-    inner: R,
-    key: &'a RsaPrivateKey,
-    cipher_block: Box<[u8]>,
-    clear_block: Vec<u8>,
-    clear_pos: usize,
-}
-
-impl<'a, R: Read> RsaReader<'a, R> {
-    fn new(inner: R, key: &'a RsaPrivateKey) -> Self {
-        Self {
-            inner,
-            key,
-            cipher_block: vec![0; key.size()].into_boxed_slice(),
-            clear_block: Vec::new(),
-            clear_pos: 0,
-        }
-    }
-}
-
-impl<'a, R: Read> Read for RsaReader<'a, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.clear_pos >= self.clear_block.len() {
-            match self.inner.read_exact(&mut self.cipher_block) {
-                Ok(()) => {
-                    self.clear_block = self
-                        .key
-                        .decrypt(Oaep::new::<Sha1>(), &self.cipher_block)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RSA decrypt failed"))?;
-                    self.clear_pos = 0;
-                }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
-                Err(e) => return Err(e),
+        .await;
+        match outcome {
+            Ok(outcome) => {
+                wot_platform::observability::database("accounts", "COMMIT", tx.commit()).await?;
+                let (label, revision) = match &outcome {
+                    SettingsOutcome::Unchanged { revision } => ("unchanged", *revision),
+                    SettingsOutcome::Committed { snapshot, .. } => {
+                        ("committed", snapshot.revision())
+                    }
+                };
+                let span = tracing::Span::current();
+                span.record("output.outcome", label);
+                span.record("output.revision", revision);
+                Ok(outcome)
+            }
+            Err(error) => {
+                wot_platform::observability::database("accounts", "ROLLBACK", tx.rollback()).await?;
+                Err(error)
             }
         }
-        let remaining = self.clear_block.len() - self.clear_pos;
-        let len = buf.len().min(remaining);
-        buf[..len].copy_from_slice(&self.clear_block[self.clear_pos..][..len]);
-        self.clear_pos += len;
-        Ok(len)
     }
 }
 
-fn read_string_variable(r: &mut dyn Read) -> io::Result<String> {
-    let len = r.read_u8()? as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-fn read_blob_variable(r: &mut dyn Read) -> io::Result<Vec<u8>> {
-    let len = r.read_u8()? as usize;
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
+#[tracing::instrument(name = "accounts.postgres.read_snapshot", skip_all, fields(ddd.bounded_context.name = "accounts", input.id = id), err)]
+pub(super) async fn read_snapshot(
+    tx: &mut Transaction<'_, sqlx::Postgres>,
+    id: i64,
+) -> Result<AccountSnapshot> {
+    let statement = "SELECT display_name, revision, credits, gold, bonds, free_xp, slots, berths, settings, depot_shells, progression, crew_roster, equipment_components FROM accounts.accounts WHERE id=$1";
+    let row = wot_platform::observability::database(
+        "accounts",
+        statement,
+        sqlx::query(statement).bind(id).fetch_optional(&mut **tx),
+    )
+    .await?
+    .ok_or(AccountNotFound(id))?;
+    let vehicles = {
+        let statement = "SELECT inventory_id,catalog_key,ammunition FROM accounts.owned_vehicles WHERE account_id=$1 ORDER BY inventory_id";
+        wot_platform::observability::database(
+            "accounts",
+            statement,
+            sqlx::query(statement).bind(id).fetch_all(&mut **tx),
+        )
+        .await
+    }?;
+    let snapshot = AccountSnapshot {
+        id,
+        display_name: row.try_get("display_name")?,
+        revision: row.try_get("revision")?,
+        balances: Balances {
+            credits: row.try_get("credits")?,
+            gold: row.try_get("gold")?,
+            bonds: row.try_get("bonds")?,
+            equipment_components: row.try_get("equipment_components")?,
+            free_xp: row.try_get("free_xp")?,
+            slots: row.try_get("slots")?,
+            berths: row.try_get("berths")?,
+        },
+        crew: row
+            .try_get::<sqlx::types::Json<CrewRoster>, _>("crew_roster")?
+            .0,
+        progression: row
+            .try_get::<sqlx::types::Json<ProgressionState>, _>("progression")?
+            .0,
+        settings: row
+            .try_get::<sqlx::types::Json<BTreeMap<i32, i32>>, _>("settings")?
+            .0,
+        depot_shells: row
+            .try_get::<sqlx::types::Json<ShellStock>, _>("depot_shells")?
+            .0,
+        vehicles: vehicles
+            .into_iter()
+            .map(|vehicle| {
+                Ok(OwnedVehicle {
+                    inventory_id: vehicle.try_get("inventory_id")?,
+                    catalog_key: vehicle.try_get("catalog_key")?,
+                    ammunition: vehicle
+                        .try_get::<sqlx::types::Json<VehicleAmmunition>, _>("ammunition")?
+                        .0,
+                })
+            })
+            .collect::<Result<_>>()?,
+    };
+    Ok(snapshot)
 }
